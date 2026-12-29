@@ -370,7 +370,7 @@ details.sub{background:var(--panel);border:1px solid var(--line);border-radius:v
   <div class="brand"><img src="icon-192.png" alt="" class="logo"><h1>Clipper Fuel Planner</h1></div>
   <p>Where to buy fuel so FBO fees get waived. Jet-A at 6.7 lb/gal.</p>
   <div class="hdr-btns"><button id="helpBtn" class="icon" title="How it works" aria-label="How it works">?</button><button id="reloadBtn" class="small" title="Reload the page and the FBO list">↻<span class="rl"> Refresh</span></button></div>
-  <span class="muted" id="ver" style="position:absolute;right:0;bottom:-16px">v1.0</span>
+  <span class="muted" id="ver" style="position:absolute;right:0;bottom:-16px">v1.01</span>
 </header>
 <nav id="tabs" aria-label="Sections">
   <button data-view="trip"><svg viewBox="0 0 24 24"><path d="M4 18c4-9 12-3 16-12"/><circle cx="4" cy="18" r="1.6"/><circle cx="20" cy="6" r="1.6"/></svg>Trip</button>
@@ -471,7 +471,7 @@ details.sub{background:var(--panel);border:1px solid var(--line);border-radius:v
   <h2>Fuel plan</h2>
   <div class="wbbar vendbar" id="vendBar" hidden></div>
   <div class="wbbar" id="wbBar" hidden></div>
-  <div class="manualbar" id="manualBar" hidden><span>You changed the plan by hand.</span><button id="resetPlan" class="small">Reset to suggested</button></div>
+  <div class="manualbar" id="manualBar" hidden><span id="manualTxt">You changed the plan by hand.</span><button id="resetPlan" class="small">Reset to suggested</button></div>
   <div class="windbar" id="windBar" hidden></div>
   <div class="tablewrap"><table class="plan" id="planTable"><thead><tr><th>Stop</th><th class="num">Buy</th><th class="num">Fees saved</th><th class="num">Land</th><th class="num">Takeoff</th><th class="fo">Fuel order</th></tr></thead><tbody></tbody></table></div>
   <p class="tanklegend" id="tankLegend"></p>
@@ -562,6 +562,7 @@ function load(){
   if(!trip.b775){ if(+trip.burn===850) trip.burn=775; trip.b775=1 }   // one-time, and not tied to dv: a phone whose saved trip already carried a newer dv still moves off the old 850 default
   // v45: wind settings for phones that saved a trip before winds existed
   if(!(+trip.tas>0)) trip.tas=AC_DEF.tas; if(trip.taxi==null||trip.taxi==="") trip.taxi=AC_DEF.taxi;
+  if(trip.manual&&trip.startPin==null&&!trip.legs.some(l=>l.pin)){ trip.startPin=true; trip.legs.forEach(l=>{ if(l.buy!=null&&l.ground!=="end") l.pin=true }) }   // v1.01: a plan changed by hand under v1.0 keeps all of its amounts
   if(!(+trip.flW>0)) trip.flW=AC_DEF.flW; if(!(+trip.flE>0)) trip.flE=AC_DEF.flE; if(trip.windsOn==null) trip.windsOn=false;
 }
 function save(){ try{ localStorage.setItem("cfp.trip",JSON.stringify(trip)) }catch(e){} }
@@ -809,15 +810,20 @@ function wbStops(r){ const lim=wbLimit(), out=[]; if(!lim) return out;
   return out }
 let lastPlanNote="";
 // Re-plan automatically whenever inputs change, unless the crew has hand-edited a Buy amount (then their numbers stand until Auto-plan is pressed).
-function plan(){ if(trip.startFuel===""||trip.startFuel==null||trip.manual||!trip.legs.some(l=>l.to)) render(); else autoPlan() }
+function plan(){ if(trip.startFuel===""||trip.startFuel==null||!trip.legs.some(l=>l.to)) render(); else autoPlan() }
+// v1.01: a Buy amount set by hand is pinned: it stays as entered, and every other stop is re-planned around it so landings still meet the minimum.
+const pinned=l=>!!l.pin&&l.buy!=null;
+function clearPins(){ trip.legs.forEach(l=>{ delete l.pin; delete l.pinCut }); trip.startPin=false; trip.manual=false }
+function pinNames(){ const a=[]; if(trip.startPin) a.push(trip.start||"start"); trip.legs.forEach(l=>{ if(pinned(l)&&l.to&&l.ground!=="end") a.push(l.to) }); return a }
 function autoPlan(){
   lastPlanNote="";
-  trip.legs.forEach(l=>{ if(l.ground!=="end") l.buy=null }); trip.startBuy=0;   // 1. waiver minimums everywhere, nothing extra at the start airport yet
-  const startCand=()=>({i:-1,l:{to:trip.start,ground:"start"},f:fboFor(trip.start)||{},start:true});
+  trip.legs.forEach(l=>{ if(l.ground==="end"||l.buy==null) delete l.pin; if(l.ground!=="end"&&!pinned(l)) l.buy=null }); if(!trip.startPin) trip.startBuy=0;   // 1. waiver minimums everywhere, nothing extra at the start airport yet; amounts set by hand stay
+  trip.manual=!!trip.startPin||trip.legs.some(pinned);
+  const startCand=()=>({i:-1,l:{to:trip.start,ground:"start",pin:!!trip.startPin,buy:0},f:fboFor(trip.start)||{},start:true});
   let r=compute();
-  const placed=[];
-  const addAt=(c,lbsNeeded)=>{                                          // add fuel at stop c (5-gal steps) without busting capacity on any later departure
-    r=compute(); let room=Infinity; for(let i=c.i+1;i<r.rows.length;i++) room=Math.min(room, +trip.cap - r.rows[i].depart);
+  const placed=[], cut=new Map(); trip.legs.forEach(l=>{ if(pinned(l)&&l.pinCut) cut.set(l,l.buy); else delete l.pinCut });   // amounts already cut to full tanks stay "top off" on later re-plans
+  const addAt=(c,lbsNeeded,tgt)=>{                                          // add fuel at stop c (5-gal steps) without busting capacity on any later departure
+    r=compute(); let room=Infinity; for(let i=c.i+1;i<r.rows.length;i++){ if(i-1>c.i&&cut.has(trip.legs[i-1])){ if(tgt>i-1) return 0; break } room=Math.min(room, +trip.cap - r.rows[i].depart) }   // a hand-set amount already cut to full tanks gives way to fuel needed before it
     if(!isFinite(room)||room<=0) return 0;
     const addGal=Math.min(Math.ceil(lbsNeeded/LBS/5)*5, Math.floor(room/LBS)); if(addGal<=0) return 0;
     if(c.start) trip.startBuy=(+trip.startBuy||0)+addGal; else c.l.buy=(r.rows[c.i].buy||0)+addGal;
@@ -827,26 +833,33 @@ function autoPlan(){
   const okStop=f=> trip.extraMode==="min" ? (f.min>0) : true;          // "Min stops only": extra fuel only where a waiver minimum already forces a purchase
   const minLand=+trip.minLand||0;
   const cantFix=new Set();
-  for(let guard=0;guard<40;guard++){                                    // 2. every landing must be at or above the minimum landing fuel
-    r=compute(); const bad=r.rows.findIndex((row,i)=>trip.legs[i].to&&row.land<minLand&&!cantFix.has(i)); if(bad<0) break;
+  for(let guard=0;guard<120;guard++){                                   // 2. every landing must be at or above the minimum landing fuel
+    r=compute();
+    { const ov=r.rows.findIndex((row,i)=>row.depart>+trip.cap+0.01&&(i===0? !!trip.startPin&&+trip.startBuy>0 : pinned(trip.legs[i-1])&&+trip.legs[i-1].buy>0));   // an amount set by hand that will not fit is cut to full tanks
+      if(ov>=0){ const over=r.rows[ov].depart-trip.cap, fit=g=>Math.max(0,Math.floor((g*LBS-over)/LBS));
+        if(ov===0){ trip.startBuy=fit(+trip.startBuy); cut.set(trip,trip.startBuy) } else { const p=trip.legs[ov-1]; p.buy=fit(+p.buy); p.pinCut=true; cut.set(p,p.buy) }
+        continue } }
+    const bad=r.rows.findIndex((row,i)=>trip.legs[i].to&&row.land<minLand&&!cantFix.has(i)); if(bad<0) break;
     let need=minLand - r.rows[bad].land;
-    const prior=[startCand(),...trip.legs.slice(0,bad).map((l,i)=>({l,i,f:fboFor(l.to,l.fbo)||{}}))].filter(x=>x.l.to&&x.l.ground!=="end"&&okStop(x.f)).sort(byPrice);
-    let got=0; for(const c of prior){ if(need<=0) break; const a=addAt(c,need); need-=a; got+=a }
-    if(got<=0){ cantFix.add(bad); lastPlanNote+=(lastPlanNote?" ":"")+"The "+fmt(minLand)+" lb landing target at "+trip.legs[bad].to+" can't be reached within capacity."; }   // skip it and keep fixing later legs
+    const byHand=!!trip.startPin||trip.legs.slice(0,bad).some(pinned);
+    const prior=[startCand(),...trip.legs.slice(0,bad).map((l,i)=>({l,i,f:fboFor(l.to,l.fbo)||{}}))].filter(x=>x.l.to&&x.l.ground!=="end"&&okStop(x.f)&&!pinned(x.l)).sort(byPrice);
+    let got=0; for(const c of prior){ if(need<=0) break; const a=addAt(c,need,bad); need-=a; got+=a }
+    if(got<=0){ cantFix.add(bad); lastPlanNote+=(lastPlanNote?" ":"")+"The "+fmt(minLand)+" lb landing target at "+trip.legs[bad].to+" can't be reached "+(byHand?"within capacity and the amounts set by hand.":"within capacity."); }   // skip it and keep fixing later legs
   }
   const target=Math.max(minLand, +trip.endTarget||0);
   let short=target - compute().final;                                   // 3. extra fuel wanted at the end of the day
   if(short>0){
-    const cands=[startCand(),...trip.legs.map((l,i)=>({l,i,f:fboFor(l.to,l.fbo)||{}}))].filter(x=>x.l.ground!=="end"&&x.l.to&&okStop(x.f));
+    const cands=[startCand(),...trip.legs.map((l,i)=>({l,i,f:fboFor(l.to,l.fbo)||{}}))].filter(x=>x.l.ground!=="end"&&x.l.to&&okStop(x.f)&&!pinned(x.l));
     cands.sort(byPrice);
-    for(const c of cands){ if(short<=0) break; short-=addAt(c,short) }
+    for(const c of cands){ if(short<=0) break; short-=addAt(c,short,Infinity) }
     if(short>LBS) lastPlanNote+=" Could not fit "+fmt(short)+" more lbs within capacity.";
   }
   { const m=new Map(); placed.forEach(x=>{ const [gal,...rest]=x.split(" gal at "); const k=rest.join(" gal at "); m.set(k,(m.get(k)||0)+ +gal) }); placed.length=0; m.forEach((g,k)=>placed.push(g+" gal at "+k)) }
+  if(cut.size) lastPlanNote+=(lastPlanNote?" ":"")+"Set by hand but more than the tanks hold, so cut to full tanks: "+[...cut].map(([k,g])=>(k===trip?(trip.start||"start"):k.to)+" "+g+" gal").join(", ")+".";
   if(placed.length) lastPlanNote="Extra fuel beyond waiver minimums placed at the cheapest "+(trip.extraMode==="min"?"fee stop(s)":"stop(s)")+" that can carry it: "+placed.join(", ")+"."+(lastPlanNote?" "+lastPlanNote:"");
   for(let pass=0;pass<3;pass++){                                        // 4. safety: never exceed capacity
     r=compute(); let fixed=true;
-    r.rows.forEach((row,i)=>{ if(i>0 && row.depart>+trip.cap){ const prev=trip.legs[i-1]; const over=row.depart-trip.cap; prev.buy=Math.max(0,Math.floor((r.rows[i-1].buy*LBS-over)/LBS)); fixed=false } });
+    r.rows.forEach((row,i)=>{ if(i>0 && row.depart>+trip.cap){ const prev=trip.legs[i-1]; if(pinned(prev)) return; const over=row.depart-trip.cap; prev.buy=Math.max(0,Math.floor((r.rows[i-1].buy*LBS-over)/LBS)); fixed=false } });
     if(fixed) break;
   }
   render();
@@ -921,7 +934,7 @@ function render(){
   const planOn=st.fuel;
   $("planPanel").hidden=!planOn;
   if(planOn){ preloadPdf(); const tb=$("planTable").querySelector("tbody"); tb.innerHTML="";
-    $("manualBar").hidden=!trip.manual;
+    $("manualBar").hidden=!trip.manual; { const pn=pinNames(); $("manualTxt").textContent= pn.length? "Set by hand: "+pn.join(", ")+". Other stops adjust to keep "+fmt(+trip.minLand||0)+" lb at landing." : "You changed the plan by hand." }
     const galCell=(key,gal,lbs,id,attrs)=> editBuy===key
       ? `<input type="number" id="${id}" value="${gal}" ${attrs} step="5" min="0" inputmode="numeric" aria-label="Gallons to buy">`
       : (gal>0?`<span class="gal">${gal} gal</span><small style="display:block;font-weight:400;font-size:11px;color:var(--muted)">${fmt(lbs)} lb</small>`:`<span class="gal">no fuel</span>`);
@@ -1016,12 +1029,12 @@ document.addEventListener("input",e=>{
   const t=e.target; if(!t.dataset) return;
   if(t.id&&t.id.startsWith("pbuy")) return;                       // plan-table edits commit when the field loses focus
   if(t.dataset.i!=null){ const l=trip.legs[+t.dataset.i]; const k=t.dataset.k;
-    if(k==="buy"){ l.buy= t.value===""? null : +t.value; trip.manual=true }
+    if(k==="buy"){ l.buy= t.value===""? null : +t.value; l.pin=l.buy!=null; delete l.pinCut; trip.manual=true }
     else if(k==="to"){ l.to=t.value.toUpperCase() }
     else if(k==="block"){ l.block=t.value; l.blockEst=false }
     else if(k==="wind"||k==="planBurn"||k==="fl"||k==="gnd"){ l[k]= t.value===""? null : +t.value }
     else l[k]=t.value;
-    if(k==="ground"&&t.value==="end") l.buy=null;
+    if(k==="ground"&&t.value==="end"){ l.buy=null; delete l.pin }
     plan(); if(k==="to"||k==="block"||k==="buy"||k==="wind"||k==="planBurn"||k==="fl"||k==="gnd"||k==="depTime"){ const el=$(t.id); if(el){el.focus(); try{ el.setSelectionRange(el.value.length,el.value.length) }catch(_){} } }
   } else { const map={tripName:"name",startApt:"start",startFuel:"startFuel",burn:"burn",minLand:"minLand",cap:"cap",mainsCap:"mainsCap",endTarget:"endTarget",tas:"tas",taxi:"taxi",flW:"flW",flE:"flE"};
     if(map[t.id]){ trip[map[t.id]]= (t.type==="number")? (t.value===""?"":+t.value) : (t.id==="startApt"?t.value.toUpperCase():t.value); const keep=t.id; plan(); const el=$(keep); if(el) el.focus() } }
@@ -1030,8 +1043,8 @@ document.addEventListener("focusout",e=>{ const t=e.target; if(rendering) return
   if(t.dataset&&t.dataset.k==="block"&&t.dataset.i!=null){ const l=trip.legs[+t.dataset.i]; if(l.block&&hours(l.block)>0){ l.block=blockFmt(hours(l.block)); render() } }
   if(t.dataset&&t.dataset.k==="depTime"&&t.dataset.i!=null){ const l=trip.legs[+t.dataset.i]; const v=hhmm(l.depTime); if(l.depTime&&v&&v!==l.depTime){ l.depTime=v; plan() } else if(l.depTime&&!v){ l.depTime=""; plan() } }
   if(t.id&&t.id.startsWith("pbuy")){ const v=t.value===""?null:Math.max(0,+t.value);
-    if(t.id==="pbuyS"){ if((+trip.startBuy||0)!==(v||0)){ trip.startBuy=v||0; trip.manual=true } }
-    else { const l=trip.legs[+t.dataset.i]; const cur=compute().rows[+t.dataset.i].buy; if(v!==cur){ l.buy=v; trip.manual=true } }
+    if(t.id==="pbuyS"){ if((+trip.startBuy||0)!==(v||0)){ trip.startBuy=v||0; trip.startPin=true; trip.manual=true } }
+    else { const l=trip.legs[+t.dataset.i]; const cur=compute().rows[+t.dataset.i].buy; if(v!==cur){ l.buy=v; l.pin=v!=null; delete l.pinCut; trip.manual=true } }
     editBuy=null; setTimeout(plan,0) } });
 document.addEventListener("keydown",e=>{ if(e.key==="Enter"&&e.target.id&&(e.target.id.startsWith("pbuy")||e.target.id==="startFuel")) e.target.blur() });
 // tap a buy amount in the plan to edit it
@@ -1052,10 +1065,10 @@ document.addEventListener("click",e=>{
   else if(b.id==="pvClose") closeSummary();
   else if(b.id==="pvShare") shareCurrentPdf();
   else if(b.id==="pvPrint") printCurrentPdf();
-  else if(b.id==="resetPlan"){ trip.manual=false; editBuy=null; autoPlan() }
+  else if(b.id==="resetPlan"){ clearPins(); editBuy=null; autoPlan() }
   else if(b.id==="windGet"||b.id==="windRefresh"){ trip.windsOn=true; WX.errAt=0; WX.status="idle"; fetchWinds(true) }
   else if(b.id==="windOff"){ trip.windsOn=false; WX.status="idle"; WX.msg=""; plan() }
-  else if(b.id==="modeCheap"||b.id==="modeMin"){ trip.extraMode= b.id==="modeMin"?"min":"cheap"; trip.manual=false; plan() }
+  else if(b.id==="modeCheap"||b.id==="modeMin"){ trip.extraMode= b.id==="modeMin"?"min":"cheap"; clearPins(); plan() }
   else if(b.id==="pasteBtn") pasteFromClipboard();
   else if(b.id==="pasteToggle") showPastePrompt($("pasteBox").hidden,true);
   else if(b.id==="manualBtn"){ trip=Object.assign(structuredClone(DEFAULT_TRIP),acSettings()); currentDayKey=null; $("legsDetails").open=true; render(); go("legsDetails","to0") }
@@ -1179,7 +1192,7 @@ function buildSummaryPdf(){
   const notes=[];
   { const vg=vendorGaps(r); if(vg.length) notes.push(`CONFIRM FUEL VENDOR before ordering (payment method): ${vg.map(x=>x.at+(x.status==="brand"?" - FBO pours "+x.name+", not confirmed for Clipper":" - nothing on file")).join("; ")}.`); }
   { const wb=wbStops(r); if(wb.length) notes.push(`CONFIRM WEIGHT & BALANCE: takeoff fuel above ${Math.round(WB_FRAC*100)}% of max (${fmt(wbLimit())} lb) at ${wb.map(x=>x.at+" ("+fmt(x.fuel)+" lb)").join(", ")}.`); }
-  if(trip.manual) notes.push("This plan includes buy amounts changed by hand.");
+  if(trip.manual){ const pn=pinNames(); notes.push(pn.length? "Buy amounts set by hand at "+pn.join(", ")+"; the other stops were planned around them." : "This plan includes buy amounts changed by hand.") }
   { const est=trip.legs.filter(l=>l.blockEst&&l.to); if(est.length) notes.push(`Block times estimated from a passenger itinerary (flight time + 0:${PAX_TAXI}) for legs to ${est.map(l=>l.to).join(", ")}.`); }
   if(lastPlanNote) notes.push(lastPlanNote.trim());
   windNotes(r,true).forEach(n=>notes.push(n));
